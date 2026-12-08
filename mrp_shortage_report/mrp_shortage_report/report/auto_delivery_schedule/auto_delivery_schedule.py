@@ -17,11 +17,16 @@ def execute(filters=None):
 
 	schedule_view = filters.get("schedule_view") or "Daily (Each Day of Month)"
 	default_shift_hours = flt(filters.get("default_shift_hours")) or 8.0
+	efficiency_pct = flt(filters.get("efficiency_pct")) or 100.0
+	if efficiency_pct <= 0:
+		efficiency_pct = 100.0
 
-	buckets = build_date_buckets(start_date, end_date, schedule_view)
+	buckets, working_days_count = build_date_buckets(start_date, end_date, schedule_view)
 	columns = get_columns(buckets)
-	data = get_data(filters, start_date, end_date, buckets, default_shift_hours)
-	return columns, data
+	data, report_summary = get_data(
+		filters, start_date, end_date, buckets, working_days_count, default_shift_hours, efficiency_pct
+	)
+	return columns, data, None, None, report_summary
 
 
 def build_date_buckets(start_date, end_date, schedule_view):
@@ -57,9 +62,9 @@ def build_date_buckets(start_date, end_date, schedule_view):
 				"label": label,
 				"dates": set(w["dates"]),
 			})
-		return buckets
+		return buckets, len(working_days)
 
-	return [
+	buckets = [
 		{
 			"fieldname": f"d_{d.strftime('%Y_%m_%d')}",
 			"label": d.strftime("%d.%m.%Y"),
@@ -67,6 +72,7 @@ def build_date_buckets(start_date, end_date, schedule_view):
 		}
 		for d in working_days
 	]
+	return buckets, len(working_days)
 
 
 def get_columns(buckets):
@@ -81,7 +87,10 @@ def get_columns(buckets):
 		{"fieldname": "po_rec_date", "label": _("PO Rec. Date"), "fieldtype": "Date", "width": 105},
 		{"fieldname": "po_qty", "label": _("PO Qty"), "fieldtype": "Float", "width": 100},
 		{"fieldname": "pending_qty", "label": _("Pending Qty"), "fieldtype": "Float", "width": 110},
+		{"fieldname": "bottleneck_machine", "label": _("Bottleneck Machine"), "fieldtype": "Data", "width": 155},
 		{"fieldname": "daily_capacity", "label": _("Daily Capacity"), "fieldtype": "Float", "width": 115},
+		{"fieldname": "hrs_required", "label": _("Hrs Required"), "fieldtype": "Float", "precision": 2, "width": 110},
+		{"fieldname": "machine_load_pct", "label": _("Machine Load %"), "fieldtype": "Percent", "precision": 1, "width": 125},
 	]
 
 	for b in buckets:
@@ -132,7 +141,6 @@ def get_sales_order_items(filters, start_date):
 	if not show_completed:
 		conditions.append("(soi.qty - IFNULL(soi.delivered_qty, 0)) > 0")
 	elif not f_so:
-		# Avoid pulling years-old completed orders unless explicitly filtered
 		values["completed_cutoff"] = add_days(start_date, -90)
 		conditions.append(
 			"((soi.qty - IFNULL(soi.delivered_qty, 0)) > 0 OR so.transaction_date >= %(completed_cutoff)s)"
@@ -156,7 +164,6 @@ def get_sales_order_items(filters, start_date):
 		INNER JOIN `tabSales Order` so ON soi.parent = so.name
 		WHERE {" AND ".join(conditions)}
 		ORDER BY
-			soi.item_code ASC,
 			COALESCE(so.po_date, so.transaction_date) ASC,
 			so.transaction_date ASC,
 			so.name ASC,
@@ -165,13 +172,16 @@ def get_sales_order_items(filters, start_date):
 	return frappe.db.sql(sql, values, as_dict=True)
 
 
-def get_workstation_daily_mins_map(default_shift_hours):
-	"""Return daily working minutes and production_capacity per Workstation and Workstation Type."""
-	default_mins = default_shift_hours * 60.0
+def get_workstation_pool_maps(default_shift_hours, efficiency_pct):
+	"""Sum active Workstation capacity per Workstation and per Workstation Type."""
+	default_raw_mins = default_shift_hours * 60.0
+	eff_factor = efficiency_pct / 100.0
+
 	ws_rows = frappe.db.sql(
 		"""
 		SELECT name, workstation_type, IFNULL(production_capacity, 1) AS production_capacity
 		FROM `tabWorkstation`
+		WHERE IFNULL(status, '') != 'Off'
 		""",
 		as_dict=True,
 	)
@@ -193,15 +203,29 @@ def get_workstation_daily_mins_map(default_shift_hours):
 
 	ws_map = {}
 	ws_type_map = {}
-	for ws in ws_rows:
-		mins = hours_by_ws.get(ws.name, 0.0) or default_mins
-		cap = flt(ws.production_capacity) or 1.0
-		info = {"mins": mins, "capacity": cap}
-		ws_map[ws.name] = info
-		if ws.workstation_type and ws.workstation_type not in ws_type_map:
-			ws_type_map[ws.workstation_type] = info
 
-	return ws_map, ws_type_map, default_mins
+	for ws in ws_rows:
+		base_mins = hours_by_ws.get(ws.name, 0.0) or default_raw_mins
+		cap = flt(ws.production_capacity) or 1.0
+		effective_mins = base_mins * cap * eff_factor
+
+		ws_map[ws.name] = {
+			"mins": effective_mins,
+			"machine_count": cap,
+			"label": ws.name,
+		}
+
+		if ws.workstation_type:
+			if ws.workstation_type not in ws_type_map:
+				ws_type_map[ws.workstation_type] = {
+					"mins": 0.0,
+					"machine_count": 0.0,
+					"label": ws.workstation_type,
+				}
+			ws_type_map[ws.workstation_type]["mins"] += effective_mins
+			ws_type_map[ws.workstation_type]["machine_count"] += cap
+
+	return ws_map, ws_type_map, default_raw_mins * eff_factor
 
 
 def _diff_minutes(start_time, end_time):
@@ -226,13 +250,13 @@ def _to_seconds(val):
 	return h * 3600 + m * 60 + s
 
 
-def get_item_daily_capacity_map(so_items, default_shift_hours):
-	"""Calculate daily production capacity per item from its default active BOM operations."""
+def get_item_bottleneck_info_map(so_items, default_shift_hours, efficiency_pct):
+	"""Return bottleneck machine pool, cycle time (mins/unit), and daily capacity per SO item."""
 	item_codes = list({row.item_code for row in so_items if row.item_code})
 	if not item_codes:
 		return {}
 
-	ws_map, ws_type_map, default_mins = get_workstation_daily_mins_map(default_shift_hours)
+	ws_map, ws_type_map, default_eff_mins = get_workstation_pool_maps(default_shift_hours, efficiency_pct)
 
 	bom_rows = frappe.db.sql(
 		"""
@@ -272,7 +296,7 @@ def get_item_daily_capacity_map(so_items, default_shift_hours):
 
 	ops = frappe.db.sql(
 		"""
-		SELECT parent, workstation, workstation_type, IFNULL(time_in_mins, 0) AS time_in_mins
+		SELECT parent, operation, workstation, workstation_type, IFNULL(time_in_mins, 0) AS time_in_mins
 		FROM `tabBOM Operation`
 		WHERE parent IN %(boms)s
 		""",
@@ -284,34 +308,58 @@ def get_item_daily_capacity_map(so_items, default_shift_hours):
 	for op in ops:
 		ops_by_bom.setdefault(op.parent, []).append(op)
 
-	def calc_bom_daily_cap(bom_no):
+	def calc_bom_bottleneck(bom_no, item_code):
 		if not bom_no or bom_no not in ops_by_bom:
-			return 0.0
+			return None
 		bom_qty = bom_qty_map.get(bom_no, 1.0)
-		bottleneck_cap = None
+		best = None
+
 		for op in ops_by_bom[bom_no]:
 			if flt(op.time_in_mins) <= 0:
 				continue
 			time_per_unit = flt(op.time_in_mins) / bom_qty
-			if op.workstation and op.workstation in ws_map:
-				ws_info = ws_map[op.workstation]
-			elif op.workstation_type and op.workstation_type in ws_type_map:
-				ws_info = ws_type_map[op.workstation_type]
+
+			if op.workstation_type:
+				pool_key = ("type", op.workstation_type)
+				ws_info = ws_type_map.get(
+					op.workstation_type,
+					{"mins": default_eff_mins, "machine_count": 1.0, "label": op.workstation_type},
+				)
+			elif op.workstation:
+				pool_key = ("ws", op.workstation)
+				ws_info = ws_map.get(
+					op.workstation,
+					{"mins": default_eff_mins, "machine_count": 1.0, "label": op.workstation},
+				)
 			else:
-				ws_info = {"mins": default_mins, "capacity": 1.0}
+				pool_key = ("item", item_code)
+				ws_info = {
+					"mins": default_eff_mins,
+					"machine_count": 1.0,
+					"label": op.operation or "Default Shift",
+				}
 
-			op_cap = (ws_info["mins"] * ws_info["capacity"]) / time_per_unit
-			if bottleneck_cap is None or op_cap < bottleneck_cap:
-				bottleneck_cap = op_cap
-		return round(bottleneck_cap, 2) if bottleneck_cap else 0.0
+			daily_cap = ws_info["mins"] / time_per_unit
+			if best is None or daily_cap < best["daily_capacity"]:
+				best = {
+					"pool_key": pool_key,
+					"pool_label": ws_info["label"],
+					"machine_count": ws_info["machine_count"],
+					"pool_daily_mins": ws_info["mins"],
+					"cycle_time_mins": time_per_unit,
+					"daily_capacity": round(daily_cap, 2),
+				}
+		return best
 
-	bom_cap_cache = {b: calc_bom_daily_cap(b) for b in bom_names}
-
-	capacity_map = {}
+	bom_cache = {}
+	info_map = {}
 	for row in so_items:
 		bom_no = row.soi_bom_no or default_bom_by_item.get(row.item_code)
-		capacity_map[row.so_item_name] = bom_cap_cache.get(bom_no, 0.0)
-	return capacity_map
+		cache_key = (bom_no, row.item_code)
+		if cache_key not in bom_cache:
+			bom_cache[cache_key] = calc_bom_bottleneck(bom_no, row.item_code)
+		info_map[row.so_item_name] = bom_cache[cache_key]
+	return info_map
 
 
 def get_amended_dates_map(so_item_names):
@@ -350,69 +398,118 @@ def format_qty(qty):
 	return f"{qty:,.2f}"
 
 
-def get_data(filters, start_date, end_date, buckets, default_shift_hours):
+def format_machine_label(info):
+	if not info:
+		return _("No BOM")
+	cnt = info["machine_count"]
+	cnt_str = int(cnt) if abs(cnt - round(cnt)) < 1e-6 else round(cnt, 1)
+	return f"{info['pool_label']} ({cnt_str}x)"
+
+
+def get_data(filters, start_date, end_date, buckets, working_days_count, default_shift_hours, efficiency_pct):
 	so_items = get_sales_order_items(filters, start_date)
 	if not so_items:
-		return []
+		return [], []
 
-	capacity_map = get_item_daily_capacity_map(so_items, default_shift_hours)
+	info_map = get_item_bottleneck_info_map(so_items, default_shift_hours, efficiency_pct)
 	amended_map = get_amended_dates_map([r.so_item_name for r in so_items])
 
-	# Group SO items by item_code for independent per-item FIFO scheduling
-	items_grouped = {}
+	# Group SO items by bottleneck machine pool for Finite Machine Loading (FIFO)
+	pool_groups = {}
+	pool_meta = {}
 	for row in so_items:
-		items_grouped.setdefault(row.item_code, []).append(row)
+		info = info_map.get(row.so_item_name)
+		if not info:
+			continue
+		pk = info["pool_key"]
+		pool_groups.setdefault(pk, []).append(row)
+		if pk not in pool_meta:
+			pool_meta[pk] = {
+				"label": info["pool_label"],
+				"machine_count": info["machine_count"],
+				"pool_daily_mins": info["pool_daily_mins"],
+				"total_req_hrs": 0.0,
+			}
+		pool_meta[pk]["total_req_hrs"] += (flt(row.pending_qty) * flt(info["cycle_time_mins"])) / 60.0
 
 	max_sim_date = add_days(start_date, 730)
 	allocations = {}
 	auto_dates = {}
 
-	for item_code, rows in items_grouped.items():
+	for pk, rows in pool_groups.items():
+		pool_daily_mins = pool_meta[pk]["pool_daily_mins"]
 		cursor_date = current_or_next_working_day(start_date)
-		remaining_day_cap = None
-		prev_cap = None
+		remaining_day_mins = pool_daily_mins
 
 		for row in rows:
 			pending = flt(row.pending_qty)
-			daily_cap = flt(capacity_map.get(row.so_item_name, 0.0))
+			info = info_map.get(row.so_item_name)
+			cycle_mins = flt(info["cycle_time_mins"]) if info else 0.0
 			allocations[row.so_item_name] = {}
 
-			if pending <= 0 or daily_cap <= 0:
+			if pending <= 0 or cycle_mins <= 0 or pool_daily_mins <= 0:
 				auto_dates[row.so_item_name] = None
 				continue
 
-			if remaining_day_cap is None or prev_cap != daily_cap:
-				remaining_day_cap = daily_cap
-				prev_cap = daily_cap
+			mins_needed = pending * cycle_mins
 
-			while pending > 1e-6 and cursor_date <= max_sim_date:
-				if remaining_day_cap <= 1e-6:
+			while mins_needed > 1e-6 and cursor_date <= max_sim_date:
+				if remaining_day_mins <= 1e-6:
 					cursor_date = next_working_day(cursor_date)
-					remaining_day_cap = daily_cap
+					remaining_day_mins = pool_daily_mins
 					continue
 
-				take = min(pending, remaining_day_cap)
+				take_mins = min(mins_needed, remaining_day_mins)
+				take_qty = take_mins / cycle_mins
 				if start_date <= cursor_date <= end_date:
 					allocations[row.so_item_name][cursor_date] = (
-						allocations[row.so_item_name].get(cursor_date, 0.0) + take
+						allocations[row.so_item_name].get(cursor_date, 0.0) + take_qty
 					)
-				pending -= take
-				remaining_day_cap -= take
+				mins_needed -= take_mins
+				remaining_day_mins -= take_mins
 
-				if pending <= 1e-6:
+				if mins_needed <= 1e-6:
 					auto_dates[row.so_item_name] = cursor_date
 					break
 
 				cursor_date = next_working_day(cursor_date)
-				remaining_day_cap = daily_cap
+				remaining_day_mins = pool_daily_mins
 
-			if pending > 1e-6:
+			if mins_needed > 1e-6:
 				auto_dates[row.so_item_name] = None
+
+	# Calculate Load % per machine pool for the selected date window
+	pool_load_pct = {}
+	report_summary = []
+	for pk, meta in sorted(
+		pool_meta.items(),
+		key=lambda kv: (kv[1]["total_req_hrs"] / max((kv[1]["pool_daily_mins"] / 60.0) * max(working_days_count, 1), 1e-6)),
+		reverse=True,
+	):
+		avail_hrs = (meta["pool_daily_mins"] / 60.0) * working_days_count
+		req_hrs = meta["total_req_hrs"]
+		load_pct = round((req_hrs / avail_hrs) * 100.0, 1) if avail_hrs > 0 else 0.0
+		pool_load_pct[pk] = load_pct
+
+		if req_hrs > 0:
+			cnt = meta["machine_count"]
+			cnt_str = int(cnt) if abs(cnt - round(cnt)) < 1e-6 else round(cnt, 1)
+			indicator = "Red" if load_pct > 100 else ("Orange" if load_pct > 85 else "Green")
+			report_summary.append({
+				"label": f"{meta['label']} ({cnt_str}x | {round(req_hrs, 1)} / {round(avail_hrs, 1)} hrs)",
+				"value": f"{load_pct}%",
+				"indicator": indicator,
+				"datatype": "Data",
+			})
 
 	result = []
 	for idx, row in enumerate(so_items, start=1):
 		pending = flt(row.pending_qty)
-		daily_cap = flt(capacity_map.get(row.so_item_name, 0.0))
+		info = info_map.get(row.so_item_name)
+		daily_cap = flt(info["daily_capacity"]) if info else 0.0
+		hrs_req = round((pending * flt(info["cycle_time_mins"])) / 60.0, 2) if info and pending > 0 else 0.0
+		load_pct = pool_load_pct.get(info["pool_key"], 0.0) if info else 0.0
+
 		item_alloc = allocations.get(row.so_item_name, {})
 		auto_date = auto_dates.get(row.so_item_name)
 		amended_date = amended_map.get(row.so_item_name)
@@ -429,7 +526,10 @@ def get_data(filters, start_date, end_date, buckets, default_shift_hours):
 			"po_rec_date": row.po_rec_date,
 			"po_qty": row.po_qty,
 			"pending_qty": pending,
+			"bottleneck_machine": format_machine_label(info),
 			"daily_capacity": daily_cap,
+			"hrs_required": hrs_req,
+			"machine_load_pct": load_pct,
 			"final_delivery_date": final_date,
 			"auto_delivery_date": auto_date.strftime("%Y-%m-%d") if auto_date else "",
 			"so_item_name": row.so_item_name,
@@ -453,7 +553,7 @@ def get_data(filters, start_date, end_date, buckets, default_shift_hours):
 
 		result.append(out)
 
-	return result
+	return result, report_summary
 
 
 @frappe.whitelist()

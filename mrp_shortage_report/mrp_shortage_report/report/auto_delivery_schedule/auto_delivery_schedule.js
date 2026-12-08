@@ -30,6 +30,13 @@ frappe.query_reports["Auto Delivery Schedule"] = {
 			"reqd": 1
 		},
 		{
+			"fieldname": "efficiency_pct",
+			"label": __("Efficiency %"),
+			"fieldtype": "Float",
+			"default": 100,
+			"reqd": 1
+		},
+		{
 			"fieldname": "sales_order",
 			"label": __("Sales Order"),
 			"fieldtype": "MultiSelectList",
@@ -172,6 +179,17 @@ frappe.query_reports["Auto Delivery Schedule"] = {
 		if (column.fieldname === "final_delivery_date" && data && data.is_amended && value) {
 			const formatted = default_formatter(value, row, column, data);
 			return `<span style="color: #1565c0; font-weight: 600;" title="${__("Manually Amended")}">${formatted} *</span>`;
+		}
+
+		if (column.fieldname === "machine_load_pct" && value !== null && value !== undefined && value !== "") {
+			const num = parseFloat(value);
+			const formatted = default_formatter(value, row, column, data);
+			if (num > 100) {
+				return `<span style="color: #c62828; font-weight: 600;">${formatted}</span>`;
+			} else if (num > 85) {
+				return `<span style="color: #ef6c00; font-weight: 600;">${formatted}</span>`;
+			}
+			return `<span style="color: #2e7d32; font-weight: 600;">${formatted}</span>`;
 		}
 
 		return default_formatter(value, row, column, data);
