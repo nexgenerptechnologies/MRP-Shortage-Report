@@ -15,13 +15,13 @@ def get_columns():
 		{"fieldname": "item_code", "label": _("Item Code"), "fieldtype": "Link", "options": "Item", "width": 150},
 		{"fieldname": "item_name", "label": _("Item Name"), "fieldtype": "Data", "width": 180},
 		{"fieldname": "customer_name", "label": _("Customer Name"), "fieldtype": "Data", "width": 170},
-		{"fieldname": "pending_so_qty", "label": _("Pending SO Qty"), "fieldtype": "Float", "precision": 2, "width": 130},
-		{"fieldname": "stock", "label": _("Stock"), "fieldtype": "Float", "precision": 2, "width": 110},
-		{"fieldname": "sfg_stock", "label": _("SFG Stock"), "fieldtype": "Float", "precision": 2, "width": 115},
-		{"fieldname": "qty_at_subcon", "label": _("Qty at Subcon."), "fieldtype": "Float", "precision": 2, "width": 130},
-		{"fieldname": "total_stock", "label": _("Total Stock"), "fieldtype": "Float", "precision": 2, "width": 120},
-		{"fieldname": "net_required", "label": _("Net Required"), "fieldtype": "Float", "precision": 2, "width": 125},
-		{"fieldname": "asking_rate", "label": _("Asking Rate"), "fieldtype": "Float", "precision": 2, "width": 120},
+		{"fieldname": "pending_so_qty", "label": _("Pending SO Qty"), "fieldtype": "Int", "width": 130},
+		{"fieldname": "stock", "label": _("Stock"), "fieldtype": "Int", "width": 110},
+		{"fieldname": "sfg_stock", "label": _("SFG Stock"), "fieldtype": "Int", "width": 115},
+		{"fieldname": "qty_at_subcon", "label": _("Qty at Subcon."), "fieldtype": "Int", "width": 130},
+		{"fieldname": "total_stock", "label": _("Total Stock"), "fieldtype": "Int", "width": 120},
+		{"fieldname": "net_required", "label": _("Net Required"), "fieldtype": "Int", "width": 125},
+		{"fieldname": "asking_rate", "label": _("Asking Rate"), "fieldtype": "Int", "width": 120},
 		{"fieldname": "pct_stock", "label": _("% Stock"), "fieldtype": "Percent", "precision": 1, "width": 100},
 	]
 
@@ -293,13 +293,13 @@ def get_data(filters):
 			item_stock_cache[item_code] = (fg_pcs, sfg_pcs, subcon_pcs)
 
 		fg_pcs, sfg_pcs, subcon_pcs = item_stock_cache[item_code]
-		pending_pcs = round(g["pending_so_qty"], 2)
-		fg_pcs = round(fg_pcs, 2)
-		sfg_pcs = round(sfg_pcs, 2)
-		subcon_pcs = round(subcon_pcs, 2)
-		total_stock = round(fg_pcs + sfg_pcs + subcon_pcs, 2)
-		net_required = round(max(pending_pcs - total_stock, 0.0), 2)
-		asking_rate = round(net_required / days_left, 2) if net_required > 0 else 0.0
+		pending_pcs = int(round(g["pending_so_qty"]))
+		fg_pcs = int(round(fg_pcs))
+		sfg_pcs = int(round(sfg_pcs))
+		subcon_pcs = int(round(subcon_pcs))
+		total_stock = fg_pcs + sfg_pcs + subcon_pcs
+		net_required = max(pending_pcs - total_stock, 0)
+		asking_rate = int(round(net_required / days_left)) if net_required > 0 else 0
 		pct_stock = round((total_stock / pending_pcs) * 100.0, 1) if pending_pcs > 0 else 0.0
 
 		if only_shortage and net_required <= 0:
