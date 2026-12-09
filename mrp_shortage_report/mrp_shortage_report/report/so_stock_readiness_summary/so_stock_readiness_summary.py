@@ -1,6 +1,6 @@
 import frappe
 from frappe import _
-from frappe.utils import cint, flt, strip_html
+from frappe.utils import cint, flt, get_last_day, getdate, today
 
 
 def execute(filters=None):
@@ -14,7 +14,6 @@ def get_columns():
 	return [
 		{"fieldname": "item_code", "label": _("Item Code"), "fieldtype": "Link", "options": "Item", "width": 150},
 		{"fieldname": "item_name", "label": _("Item Name"), "fieldtype": "Data", "width": 180},
-		{"fieldname": "description", "label": _("Description"), "fieldtype": "Data", "width": 220},
 		{"fieldname": "customer_name", "label": _("Customer Name"), "fieldtype": "Data", "width": 170},
 		{"fieldname": "pending_so_qty", "label": _("Pending SO Qty"), "fieldtype": "Float", "precision": 2, "width": 130},
 		{"fieldname": "stock", "label": _("Stock"), "fieldtype": "Float", "precision": 2, "width": 110},
@@ -22,6 +21,7 @@ def get_columns():
 		{"fieldname": "qty_at_subcon", "label": _("Qty at Subcon."), "fieldtype": "Float", "precision": 2, "width": 130},
 		{"fieldname": "total_stock", "label": _("Total Stock"), "fieldtype": "Float", "precision": 2, "width": 120},
 		{"fieldname": "net_required", "label": _("Net Required"), "fieldtype": "Float", "precision": 2, "width": 125},
+		{"fieldname": "asking_rate", "label": _("Asking Rate"), "fieldtype": "Float", "precision": 2, "width": 120},
 		{"fieldname": "pct_stock", "label": _("% Stock"), "fieldtype": "Percent", "precision": 1, "width": 100},
 	]
 
@@ -70,7 +70,6 @@ def get_pending_so_items(filters):
 		SELECT
 			soi.item_code,
 			soi.item_name,
-			soi.description,
 			so.customer,
 			IFNULL(so.customer_name, so.customer) AS customer_name,
 			(soi.qty - IFNULL(soi.delivered_qty, 0)) AS pending_qty
@@ -272,11 +271,14 @@ def get_data(filters):
 			grouped[key] = {
 				"item_code": r.item_code,
 				"item_name": r.item_name,
-				"description": strip_html(r.description or "").strip(),
 				"customer_name": r.customer_name,
 				"pending_so_qty": 0.0,
 			}
 		grouped[key]["pending_so_qty"] += pending_pcs
+
+	today_date = getdate(today())
+	last_day = get_last_day(today_date)
+	days_left = max((last_day - today_date).days, 1)
 
 	item_stock_cache = {}
 	only_shortage = cint(filters.get("only_shortage"))
@@ -297,6 +299,7 @@ def get_data(filters):
 		subcon_pcs = round(subcon_pcs, 2)
 		total_stock = round(fg_pcs + sfg_pcs + subcon_pcs, 2)
 		net_required = round(max(pending_pcs - total_stock, 0.0), 2)
+		asking_rate = round(net_required / days_left, 2) if net_required > 0 else 0.0
 		pct_stock = round((total_stock / pending_pcs) * 100.0, 1) if pending_pcs > 0 else 0.0
 
 		if only_shortage and net_required <= 0:
@@ -305,7 +308,6 @@ def get_data(filters):
 		result.append({
 			"item_code": item_code,
 			"item_name": g["item_name"],
-			"description": g["description"],
 			"customer_name": g["customer_name"],
 			"pending_so_qty": pending_pcs,
 			"stock": fg_pcs,
@@ -313,6 +315,7 @@ def get_data(filters):
 			"qty_at_subcon": subcon_pcs,
 			"total_stock": total_stock,
 			"net_required": net_required,
+			"asking_rate": asking_rate,
 			"pct_stock": pct_stock,
 		})
 
