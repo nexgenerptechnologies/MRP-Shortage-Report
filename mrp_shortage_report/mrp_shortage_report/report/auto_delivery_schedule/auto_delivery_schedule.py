@@ -1,7 +1,7 @@
 import datetime
 import frappe
 from frappe import _
-from frappe.utils import add_days, cint, flt, getdate, today
+from frappe.utils import add_days, cint, escape_html, flt, getdate, today
 
 
 AMEND_KEY_PREFIX = "ads_amend_"
@@ -23,10 +23,10 @@ def execute(filters=None):
 
 	buckets, working_days_count = build_date_buckets(start_date, end_date, schedule_view)
 	columns = get_columns(buckets)
-	data, report_summary = get_data(
+	data, report_summary, message = get_data(
 		filters, start_date, end_date, buckets, working_days_count, default_shift_hours, efficiency_pct
 	)
-	return columns, data, None, None, report_summary
+	return columns, data, message, None, report_summary
 
 
 def build_date_buckets(start_date, end_date, schedule_view):
@@ -89,6 +89,7 @@ def get_columns(buckets):
 		{"fieldname": "pending_qty", "label": _("Pending Qty"), "fieldtype": "Float", "width": 110},
 		{"fieldname": "bottleneck_machine", "label": _("Bottleneck Machine"), "fieldtype": "Data", "width": 155},
 		{"fieldname": "daily_capacity", "label": _("Daily Capacity"), "fieldtype": "Float", "width": 115},
+		{"fieldname": "cycle_time_mins", "label": _("Cycle Time (mins)"), "fieldtype": "Float", "precision": 4, "width": 125},
 		{"fieldname": "hrs_required", "label": _("Hrs Required"), "fieldtype": "Float", "precision": 2, "width": 110},
 		{"fieldname": "machine_load_pct", "label": _("Machine Load %"), "fieldtype": "Percent", "precision": 1, "width": 125},
 	]
@@ -409,7 +410,7 @@ def format_machine_label(info):
 def get_data(filters, start_date, end_date, buckets, working_days_count, default_shift_hours, efficiency_pct):
 	so_items = get_sales_order_items(filters, start_date)
 	if not so_items:
-		return [], []
+		return [], [], None
 
 	info_map = get_item_bottleneck_info_map(so_items, default_shift_hours, efficiency_pct)
 	amended_map = get_amended_dates_map([r.so_item_name for r in so_items])
@@ -429,8 +430,20 @@ def get_data(filters, start_date, end_date, buckets, working_days_count, default
 				"machine_count": info["machine_count"],
 				"pool_daily_mins": info["pool_daily_mins"],
 				"total_req_hrs": 0.0,
+				"orders": [],
 			}
-		pool_meta[pk]["total_req_hrs"] += (flt(row.pending_qty) * flt(info["cycle_time_mins"])) / 60.0
+		pending = flt(row.pending_qty)
+		cycle_mins = flt(info["cycle_time_mins"])
+		req_hrs = (pending * cycle_mins) / 60.0 if pending > 0 and cycle_mins > 0 else 0.0
+		pool_meta[pk]["total_req_hrs"] += req_hrs
+		if req_hrs > 0:
+			pool_meta[pk]["orders"].append({
+				"sales_order": row.sales_order,
+				"item_name": row.item_name or row.item_code,
+				"pending_qty": pending,
+				"cycle_time_mins": cycle_mins,
+				"req_hrs": req_hrs,
+			})
 
 	max_sim_date = add_days(start_date, 730)
 	allocations = {}
@@ -481,6 +494,9 @@ def get_data(filters, start_date, end_date, buckets, working_days_count, default
 	# Calculate Load % per machine pool for the selected date window
 	pool_load_pct = {}
 	report_summary = []
+	breakdown_rows = []
+	eff_factor = efficiency_pct / 100.0
+
 	for pk, meta in sorted(
 		pool_meta.items(),
 		key=lambda kv: (kv[1]["total_req_hrs"] / max((kv[1]["pool_daily_mins"] / 60.0) * max(working_days_count, 1), 1e-6)),
@@ -496,17 +512,36 @@ def get_data(filters, start_date, end_date, buckets, working_days_count, default
 			cnt_str = int(cnt) if abs(cnt - round(cnt)) < 1e-6 else round(cnt, 1)
 			indicator = "Red" if load_pct > 100 else ("Orange" if load_pct > 85 else "Green")
 			report_summary.append({
-				"label": f"{meta['label']} ({cnt_str}x | {round(req_hrs, 1)} / {round(avail_hrs, 1)} hrs)",
+				"label": f"{meta['label']} ({cnt_str}x)",
 				"value": f"{load_pct}%",
 				"indicator": indicator,
 				"datatype": "Data",
 			})
+			shift_hrs_per_machine = (
+				(meta["pool_daily_mins"] / (cnt * 60.0 * eff_factor))
+				if cnt > 0 and eff_factor > 0
+				else default_shift_hours
+			)
+			breakdown_rows.append({
+				"label": meta["label"],
+				"cnt_str": cnt_str,
+				"shift_hrs": shift_hrs_per_machine,
+				"working_days": working_days_count,
+				"efficiency_pct": efficiency_pct,
+				"avail_hrs": avail_hrs,
+				"req_hrs": req_hrs,
+				"load_pct": load_pct,
+				"orders": meta["orders"],
+			})
+
+	message = build_breakdown_message(breakdown_rows)
 
 	result = []
 	for idx, row in enumerate(so_items, start=1):
 		pending = flt(row.pending_qty)
 		info = info_map.get(row.so_item_name)
 		daily_cap = flt(info["daily_capacity"]) if info else 0.0
+		cycle_mins = round(flt(info["cycle_time_mins"]), 4) if info else 0.0
 		hrs_req = round((pending * flt(info["cycle_time_mins"])) / 60.0, 2) if info and pending > 0 else 0.0
 		load_pct = pool_load_pct.get(info["pool_key"], 0.0) if info else 0.0
 
@@ -528,6 +563,7 @@ def get_data(filters, start_date, end_date, buckets, working_days_count, default
 			"pending_qty": pending,
 			"bottleneck_machine": format_machine_label(info),
 			"daily_capacity": daily_cap,
+			"cycle_time_mins": cycle_mins,
 			"hrs_required": hrs_req,
 			"machine_load_pct": load_pct,
 			"final_delivery_date": final_date,
@@ -553,7 +589,71 @@ def get_data(filters, start_date, end_date, buckets, working_days_count, default
 
 		result.append(out)
 
-	return result, report_summary
+	return result, report_summary, message
+
+
+def build_breakdown_message(breakdown_rows):
+	if not breakdown_rows:
+		return None
+
+	trs = []
+	for b in breakdown_rows:
+		color = "#c62828" if b["load_pct"] > 100 else ("#ef6c00" if b["load_pct"] > 85 else "#2e7d32")
+		order_lines = []
+		for o in b["orders"]:
+			order_lines.append(
+				f"<tr>"
+				f"<td style='padding:3px 6px;'>{escape_html(o['sales_order'])}</td>"
+				f"<td style='padding:3px 6px;'>{escape_html(o['item_name'])}</td>"
+				f"<td style='padding:3px 6px; text-align:right;'>{format_qty(o['pending_qty'])}</td>"
+				f"<td style='padding:3px 6px; text-align:right;'>{o['cycle_time_mins']:.4f}m</td>"
+				f"<td style='padding:3px 6px; text-align:right; font-weight:600;'>{o['req_hrs']:.2f} hrs</td>"
+				f"</tr>"
+			)
+
+		orders_table = (
+			"<details style='margin-top:4px;'>"
+			f"<summary style='cursor:pointer; color:#1565c0; font-size:12px;'>"
+			f"<b>{b['req_hrs']:,.1f} hrs</b> ({len(b['orders'])} orders — click to inspect)</summary>"
+			"<table class='table table-bordered' style='margin-top:6px; font-size:11px; background:#fff;'>"
+			"<thead><tr>"
+			"<th>Sales Order</th><th>Item</th><th style='text-align:right;'>Pending Qty</th>"
+			"<th style='text-align:right;'>Cycle Time</th><th style='text-align:right;'>Hrs (Qty × Time ÷ 60)</th>"
+			"</tr></thead>"
+			f"<tbody>{''.join(order_lines)}</tbody>"
+			"</table></details>"
+		)
+
+		avail_formula = (
+			f"{b['cnt_str']}x × {b['shift_hrs']:.1f}h × {b['working_days']}d × {b['efficiency_pct']:g}% "
+			f"= <b>{b['avail_hrs']:,.1f} hrs</b>"
+		)
+
+		trs.append(
+			"<tr>"
+			f"<td style='padding:6px 8px; font-weight:600;'>{escape_html(b['label'])} ({b['cnt_str']}x)</td>"
+			f"<td style='padding:6px 8px;'>{orders_table}</td>"
+			f"<td style='padding:6px 8px;'>{avail_formula}</td>"
+			f"<td style='padding:6px 8px; text-align:right; font-weight:700; color:{color};'>{b['load_pct']:.1f}%</td>"
+			"</tr>"
+		)
+
+	return (
+		"<details style='margin:6px 0 10px 0; padding:8px 12px; background:#f8f9fa; border:1px solid #e2e8f0; border-radius:6px;'>"
+		"<summary style='cursor:pointer; font-weight:600; color:#334155;'>"
+		"Machine Hours Calculation Breakdown (Click to expand)"
+		"</summary>"
+		"<div style='overflow-x:auto; margin-top:8px;'>"
+		"<table class='table table-bordered' style='margin-bottom:0; font-size:12px; background:#fff;'>"
+		"<thead><tr>"
+		"<th>Machine / Type</th>"
+		"<th>Required Hrs (Sum of Pending Orders)</th>"
+		"<th>Available Hrs (Machines × Shift × Working Days × Eff %)</th>"
+		"<th style='text-align:right;'>Load %</th>"
+		"</tr></thead>"
+		f"<tbody>{''.join(trs)}</tbody>"
+		"</table></div></details>"
+	)
 
 
 @frappe.whitelist()
